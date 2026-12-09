@@ -2,8 +2,14 @@
 import asyncio
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any
+
+logger = logging.getLogger(__name__)
+_UPDATE_PAUSE_RETRY_INITIAL_SECONDS = 1.0
+_UPDATE_PAUSE_RETRY_MAX_SECONDS = 30.0
+_UPDATE_PAUSE_CANCEL_POLL_SECONDS = 0.1
 
 
 class CronExecutionUnknown(RuntimeError):
@@ -75,7 +81,7 @@ def _lift_pause(job_id, pause):
 
 def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
     from gateway.session_cron import owner_for_home, operation
-    from hermes_cli.gateway_client import connect_gateway
+    from hermes_cli.gateway_client import GatewayUnavailableError, connect_gateway
     from hermes_constants import get_hermes_home
     from storage_user_copy import error_type_name
     from utils import atomic_json_write
@@ -154,8 +160,53 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+        delay = _UPDATE_PAUSE_RETRY_INITIAL_SECONDS
+        pause_started_at = None
+        loop = asyncio.get_running_loop()
+
+        # This is an in-worker defer, not a persistent retry record. If this worker exits during
+        # the pause, interrupted-execution recovery retains its no-resubmit policy for safety.
+
+        def raise_if_cancelled():
+            if cancel_event is not None and cancel_event.is_set():
+                from cron.cancellation import cancel_reason
+                raise RuntimeError(f'Cron job was stopped: {cancel_reason(cancel_event)}')
+
+        async def wait_for_pause_retry() -> None:
+            deadline = loop.time() + delay
+            while True:
+                raise_if_cancelled()
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return
+                await asyncio.sleep(min(remaining, _UPDATE_PAUSE_CANCEL_POLL_SECONDS))
+
+        while True:
+            raise_if_cancelled()
+            try:
+                async with connect_gateway() as client:
+                    # Cancellation can arrive while connect_gateway is waiting for the resumed
+                    # gateway. Do not prepare an admission journal or submit after that signal.
+                    raise_if_cancelled()
+                    result = await observe(lambda op, data: client.rpc('cron.' + op, **data))
+            except GatewayUnavailableError as exc:
+                # ``connect_gateway`` rejects before yielding a client while the update fence is
+                # active. ``observe`` has not written an admission journal or submitted a request
+                # in that case, so this same claimed fire can wait and retry without repeating any
+                # agent-side effect. Once ``attempted`` is true, retain the existing unknown-run
+                # handling: the owner may have accepted the request and must not be submitted twice.
+                if attempted or (exc.state, exc.reason_code) != ('draining', 'update_paused'):
+                    raise
+                if pause_started_at is None:
+                    pause_started_at = loop.time()
+                    logger.info("Cron job %s admission deferred while update is paused", job['id'])
+                await wait_for_pause_retry()
+                delay = min(delay * 2, _UPDATE_PAUSE_RETRY_MAX_SECONDS)
+                continue
+            if pause_started_at is not None:
+                logger.info("Cron job %s admission resumed after update pause (%.1fs)",
+                            job['id'], loop.time() - pause_started_at)
+            return result
 
     try:
         if owner is not None:
@@ -170,6 +221,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 observe(lambda op, data: operation(authority, op, data)), loop).result()
         return asyncio.run(remote())
     except Exception as exc:
+        if not attempted and cancel_event is not None and cancel_event.is_set():
+            raise
         if attempted:
             raise CronExecutionUnknown(f'Cron execution unverified; reconcile {journal}: {exc}') from exc
         error = f'{error_type_name(exc)}: {exc}'
